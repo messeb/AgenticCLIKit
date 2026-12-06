@@ -2,19 +2,38 @@ version: 2
 updates:
   # The package itself has no third-party dependencies by design, but the
   # workflows do — those are what needs watching.
+  #
+  # At most one pull request per Monday. Dependabot only opens a pull request
+  # when an action has a newer version, so a Monday with no updates produces
+  # none. `groups` folds all action updates into a single pull request, and
+  # `open-pull-requests-limit: 1` stops a second one opening while the first is
+  # unmerged.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 1
+    groups:
+      actions:
+        patterns:
+          - "*"
     labels:
       - "dependencies"
     reviewers:
       - "messeb"
 
+  # No Swift dependencies today, so this stays quiet until one is added.
   - package-ecosystem: "swift"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 1
     labels:
       - "dependencies"
     reviewers:
