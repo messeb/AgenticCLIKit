@@ -25,12 +25,15 @@ jobs:
           if [[ -n "$LATEST" ]]; then sudo xcode-select -s "$LATEST"; fi
           swift --version
 
-      - name: Install CLIs
+      # Installs the versions pinned in .github/cli-versions.json. The daily
+      # "CLI versions" workflow tests newer releases and proposes new pins by PR,
+      # so this job only moves when a pin is merged.
+      - name: Install pinned CLIs
         run: |
-          npm install -g @anthropic-ai/claude-code @openai/codex @github/copilot
           curl -LsSf https://astral.sh/uv/install.sh | sh
-          "$HOME/.local/bin/uv" tool install mistral-vibe
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          Scripts/install-cli-versions.sh .github/cli-versions.json
           # `agy` has no unattended installer; the Antigravity adapter is
           # skipped here and covered by the local integration suite.
 
