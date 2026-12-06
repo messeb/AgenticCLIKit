@@ -1,0 +1,157 @@
+name: CLI versions
+
+# Daily check for new releases of the CLIs the adapters drive.
+#
+# `.github/cli-versions.json` records the versions the adapters were last
+# verified against. Each day this job resolves the latest published versions. If
+# nothing changed it exits without installing anything. If something did, it
+# installs exactly those versions, runs the discovery probe, and — only when the
+# probe passes — opens a pull request that records them. A failing probe records
+# nothing and fails the run, so the drift is visible in Actions.
+#
+# Merging the pull request is a human decision: it is the record of what the
+# package was last verified against, not an automatic release.
+
+on:
+  schedule:
+    - cron: "15 5 * * *" # daily, 05:15 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: cli-versions
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  RECORD: .github/cli-versions.json
+  BRANCH: cli-versions/auto
+
+jobs:
+  update:
+    name: Verify and record new CLI releases
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve latest versions
+        run: Scripts/cli-latest-versions.sh > latest.json && cat latest.json
+
+      - name: Compare with recorded versions
+        id: diff
+        run: |
+          CHANGED=$(jq -r --argjson recorded "$(cat "$RECORD")" \
+            'to_entries[] | select(.value != $recorded[.key]) | "\(.key) \($recorded[.key] // "none") -> \(.value)"' \
+            latest.json)
+          if [[ -z "$CHANGED" ]]; then
+            echo "No CLI release since the last verified run"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Changed:"
+            echo "$CHANGED"
+            {
+              echo "changed=true"
+              echo 'summary<<EOF'
+              echo "$CHANGED"
+              echo EOF
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Select the newest installed Xcode
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          LATEST=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [[ -n "$LATEST" ]]; then sudo xcode-select -s "$LATEST"; fi
+          swift --version
+
+      # Install the exact versions resolved above, not whatever `latest` is at
+      # install time, so the probe tests the same thing that gets recorded.
+      - name: Install the new CLI versions
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          npm install -g \
+            "@anthropic-ai/claude-code@$(jq -r .claude latest.json)" \
+            "@openai/codex@$(jq -r .codex latest.json)" \
+            "@github/copilot@$(jq -r .copilot latest.json)" \
+            "@xai-official/grok@$(jq -r .grok latest.json)"
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          "$HOME/.local/bin/uv" tool install "mistral-vibe==$(jq -r .vibe latest.json)"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Probe the installed CLIs
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          set -o pipefail
+          AGENTICCLIKIT_INTEGRATION=1 swift test \
+            --filter 'DiscoveryIntegrationTests/discoversVersions' 2>&1 | tee probe.log
+
+      # Only reached when the probe passed (the step above fails the job
+      # otherwise). The branch is rebuilt from main on every run, so a re-run
+      # with newer versions replaces the pending pull request's content instead of
+      # stacking commits on it.
+      - name: Record the verified versions
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGED: ${{ steps.diff.outputs.summary }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH" origin/main
+          cp latest.json "$RECORD"
+          if git diff --quiet -- "$RECORD"; then
+            echo "Recorded versions already match main; nothing to do"
+            exit 0
+          fi
+
+          git add "$RECORD"
+          {
+            echo "chore(cli): record verified CLI versions"
+            echo
+            echo "Probe passed against the latest releases:"
+            echo
+            echo "$CHANGED" | sed 's/^/- /'
+          } > commit.txt
+          git commit -F commit.txt
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+
+          EXISTING=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if [[ -n "$EXISTING" ]]; then
+            echo "PR #$EXISTING already open; branch updated"
+            exit 0
+          fi
+
+          gh pr create \
+            --base main \
+            --head "$BRANCH" \
+            --title "chore(cli): record verified CLI versions" \
+            --body "The daily **CLI versions** job found new releases and the discovery probe passed against them.
+
+          Merging this records the versions in \`.github/cli-versions.json\` as the last verified set. Nothing else changes.
+
+          Changed:
+
+          $(echo "$CHANGED" | sed 's/^/- /')
+
+          If the probe had failed, this pull request would not exist. Check the **CLI versions** run log for the probe output."
+
+      - name: Summary
+        if: always()
+        env:
+          CHANGED_STATE: ${{ steps.diff.outputs.changed }}
+          CHANGED: ${{ steps.diff.outputs.summary }}
+        run: |
+          {
+            echo "### CLI versions"
+            echo
+            if [[ "$CHANGED_STATE" != "true" ]]; then
+              echo "No new CLI releases since the last verified run."
+            else
+              echo "Probe ran against:"
+              echo
+              echo "$CHANGED" | sed 's/^/- /'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
